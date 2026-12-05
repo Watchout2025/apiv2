@@ -14,15 +14,13 @@ app = FastAPI()
 # CONFIGURATION
 # --------------------------------------------------
 
-UPSTREAM_URL = (
-    "https://gzip.rousav.tech/"
-    "tvshows/035fbf3a267480d0b245/index.m3u8"
-)
+ALLOWED_ORIGINS = [
+    "https://netout.pages.dev",
+    "https://vidout.pages.dev",
+]
 
 UPSTREAM_HOST = "gzip.rousav.tech"
 
-# Add additional legitimate CDN hosts here through
-# Render environment variable if the manifest uses them.
 ALLOWED_HOSTS = {
     host.strip().lower()
     for host in os.getenv(
@@ -32,10 +30,11 @@ ALLOWED_HOSTS = {
     if host.strip()
 }
 
-ALLOWED_ORIGINS = [
-    "https://netout.pages.dev",
-    "https://vidout.pages.dev",
-]
+TIMEOUT = httpx.Timeout(
+    30.0,
+    read=60.0,
+    connect=15.0
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -49,6 +48,10 @@ app.add_middleware(
         "Accept-Ranges",
     ],
 )
+
+# --------------------------------------------------
+# UPSTREAM HEADERS
+# --------------------------------------------------
 
 UPSTREAM_HEADERS = {
     "Accept": "*/*",
@@ -74,63 +77,73 @@ UPSTREAM_HEADERS = {
     ),
 }
 
-TIMEOUT = httpx.Timeout(30.0, read=60.0)
-
-
 # --------------------------------------------------
 # URL VALIDATION
 # --------------------------------------------------
 
 def validate_url(url):
-    parsed = urlparse(url)
+
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        raise HTTPException(400, "Invalid URL")
 
     if parsed.scheme not in ("http", "https"):
         raise HTTPException(403, "Invalid URL scheme")
 
     if not parsed.hostname:
-        raise HTTPException(403, "Invalid hostname")
+        raise HTTPException(400, "Missing hostname")
 
     hostname = parsed.hostname.lower()
 
     if hostname not in ALLOWED_HOSTS:
-        raise HTTPException(403, "Upstream host not allowed")
+        raise HTTPException(
+            403,
+            f"Upstream host not allowed: {hostname}"
+        )
 
     if parsed.port and parsed.port not in (80, 443):
         raise HTTPException(403, "Invalid port")
 
     if parsed.username or parsed.password:
-        raise HTTPException(403, "Invalid URL credentials")
+        raise HTTPException(403, "URL credentials not allowed")
 
     return url
 
 
 # --------------------------------------------------
-# OPEN UPSTREAM WITH SAFE REDIRECT HANDLING
+# UPSTREAM REQUEST WITH REDIRECT SUPPORT
 # --------------------------------------------------
 
 async def open_upstream(client, method, url, headers):
+
     url = validate_url(url)
 
     for _ in range(6):
-        upstream_request = client.build_request(
-            method,
-            url,
-            headers=headers
-        )
 
         upstream = await client.send(
-            upstream_request,
+            client.build_request(
+                method,
+                url,
+                headers=headers
+            ),
             stream=True
         )
 
-        if upstream.status_code not in (301, 302, 303, 307, 308):
+        if upstream.status_code not in (
+            301, 302, 303, 307, 308
+        ):
             return upstream
 
         location = upstream.headers.get("location")
+
         await upstream.aclose()
 
         if not location:
-            raise HTTPException(502, "Invalid upstream redirect")
+            raise HTTPException(
+                502,
+                "Upstream redirect without location"
+            )
 
         url = validate_url(urljoin(url, location))
 
@@ -138,10 +151,11 @@ async def open_upstream(client, method, url, headers):
 
 
 # --------------------------------------------------
-# BUILD RENDER PROXY URL
+# BUILD PROXY URL
 # --------------------------------------------------
 
 def make_proxy_url(request, target):
+
     return (
         str(request.base_url).rstrip("/")
         + "/proxy?url="
@@ -150,7 +164,7 @@ def make_proxy_url(request, target):
 
 
 # --------------------------------------------------
-# REWRITE HLS PLAYLIST
+# HLS PLAYLIST REWRITER
 # --------------------------------------------------
 
 URI_PATTERN = re.compile(
@@ -163,51 +177,47 @@ def rewrite_playlist(content, base_url, request):
 
     text = content.decode("utf-8-sig")
 
-    def rewrite_url(url):
-        url = url.strip()
+    def rewrite_url(original):
 
-        if not url:
-            return url
+        original = original.strip()
 
-        # Do not rewrite DRM-specific or inline data URIs.
-        if url.lower().startswith(("data:", "skd:", "urn:")):
-            return url
+        if not original:
+            return original
 
-        target = urljoin(base_url, url)
+        # Preserve non-HTTP resource schemes.
+        if original.lower().startswith((
+            "data:",
+            "skd:",
+            "urn:"
+        )):
+            return original
 
-        parsed = urlparse(target)
+        absolute = urljoin(base_url, original)
+
+        parsed = urlparse(absolute)
 
         if parsed.scheme not in ("http", "https"):
-            return url
+            return original
 
-        try:
-            validate_url(target)
-        except HTTPException:
-            # Do not expose an unapproved host through
-            # this proxy. Configure its hostname first.
-            raise HTTPException(
-                403,
-                f"Playlist references an unapproved host: {parsed.hostname}"
-            )
+        validate_url(absolute)
 
-        return make_proxy_url(request, target)
+        return make_proxy_url(request, absolute)
 
-    rewritten_lines = []
+    output = []
 
     for line in text.splitlines():
 
         stripped = line.strip()
 
         if not stripped:
-            rewritten_lines.append(line)
+            output.append(line)
             continue
 
-        # Rewrite URI attributes:
-        # EXT-X-KEY, EXT-X-MAP, EXT-X-MEDIA,
-        # EXT-X-I-FRAME-STREAM-INF, etc.
+        # HLS tags containing URI attributes.
         if stripped.startswith("#"):
 
             def replace_uri(match):
+
                 original = (
                     match.group(2)
                     if match.group(2) is not None
@@ -216,25 +226,30 @@ def rewrite_playlist(content, base_url, request):
 
                 rewritten = rewrite_url(original)
 
-                return match.group(1) + '"' + rewritten + '"'
+                return (
+                    match.group(1)
+                    + '"'
+                    + rewritten
+                    + '"'
+                )
 
-            line = URI_PATTERN.sub(replace_uri, line)
+            output.append(
+                URI_PATTERN.sub(replace_uri, line)
+            )
 
-            rewritten_lines.append(line)
-            continue
+        else:
+            # Nested playlists, media segments and other
+            # ordinary URI lines.
+            leading = line[:len(line) - len(line.lstrip())]
+            trailing = line[len(line.rstrip()):]
 
-        # Rewrite ordinary playlist resource lines:
-        # nested M3U8 playlists, TS, M4S, AAC, etc.
-        leading = line[:len(line) - len(line.lstrip())]
-        trailing = line[len(line.rstrip()):]
+            output.append(
+                leading
+                + rewrite_url(stripped)
+                + trailing
+            )
 
-        resource = stripped
-
-        rewritten_lines.append(
-            leading + rewrite_url(resource) + trailing
-        )
-
-    return "\n".join(rewritten_lines) + "\n"
+    return "\n".join(output) + "\n"
 
 
 # --------------------------------------------------
@@ -244,31 +259,46 @@ def rewrite_playlist(content, base_url, request):
 @app.get("/")
 @app.get("/health")
 async def health():
+
     return {
         "status": "online",
         "service": "HLS Proxy",
-        "upstream": UPSTREAM_HOST
+        "upstream": "query parameter required",
+        "default_upstream": None
     }
 
 
 # --------------------------------------------------
-# HLS PROXY
+# MAIN PROXY
 # --------------------------------------------------
 
 @app.api_route("/proxy", methods=["GET", "HEAD"])
 async def proxy(request: Request):
 
-    target = request.query_params.get("url") or UPSTREAM_URL
+    # No default upstream URL.
+    target = request.query_params.get("url")
+
+    if not target:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing required url parameter"
+        )
 
     target = validate_url(target)
 
     headers = UPSTREAM_HEADERS.copy()
 
-    # Forward byte-range requests for video seeking.
+    # Forward byte-range requests for seeking.
     for name in ("range", "if-range"):
+
         value = request.headers.get(name)
+
         if value:
             headers[name] = value
+
+    # Avoid compressed range responses.
+    if "range" in headers:
+        headers["Accept-Encoding"] = "identity"
 
     client = httpx.AsyncClient(
         timeout=TIMEOUT,
@@ -276,6 +306,7 @@ async def proxy(request: Request):
     )
 
     try:
+
         upstream = await open_upstream(
             client,
             request.method,
@@ -283,59 +314,66 @@ async def proxy(request: Request):
             headers
         )
 
-        # Remove hop-by-hop and encoding headers.
-        response_headers = {}
+        upstream_url = str(upstream.url)
 
-        for key in (
-            "content-type",
-            "cache-control",
-            "content-range",
-            "accept-ranges",
-            "etag",
-            "last-modified",
-            "expires",
-        ):
-            if key in upstream.headers:
-                response_headers[key] = upstream.headers[key]
-
-        # Determine whether the response is an HLS playlist.
         content_type = upstream.headers.get(
             "content-type", ""
         ).lower()
 
+        # Detect HLS playlists.
         is_playlist = (
-            urlparse(str(upstream.url)).path.lower().endswith(".m3u8")
+            urlparse(upstream_url).path.lower().endswith(".m3u8")
             or "mpegurl" in content_type
             or "x-mpegurl" in content_type
         )
 
+        # Forward relevant response headers.
+        response_headers = {}
+
+        for key in (
+            "content-type",
+            "content-range",
+            "accept-ranges",
+            "etag",
+            "last-modified",
+            "cache-control",
+            "expires",
+            "content-disposition",
+        ):
+
+            if key in upstream.headers:
+                response_headers[key] = upstream.headers[key]
+
         # ------------------------------------------
-        # PLAYLIST RESPONSE
+        # HLS PLAYLIST
         # ------------------------------------------
 
-        if is_playlist:
+        if is_playlist and request.method == "GET":
 
             body = await upstream.aread()
+
+            status_code = upstream.status_code
 
             await upstream.aclose()
             await client.aclose()
 
-            if upstream.status_code >= 400:
+            if status_code >= 400:
+
                 return Response(
                     content=body,
-                    status_code=upstream.status_code,
+                    status_code=status_code,
                     headers=response_headers
                 )
 
             rewritten = rewrite_playlist(
                 body,
-                str(upstream.url),
+                upstream_url,
                 request
             )
 
             return Response(
                 content=rewritten.encode("utf-8"),
-                status_code=upstream.status_code,
+                status_code=status_code,
                 media_type="application/vnd.apple.mpegurl",
                 headers={
                     "Cache-Control": "no-store"
@@ -343,23 +381,34 @@ async def proxy(request: Request):
             )
 
         # ------------------------------------------
-        # VIDEO SEGMENTS / KEYS / OTHER RESOURCES
+        # HEAD REQUEST
         # ------------------------------------------
 
         if request.method == "HEAD":
+
+            status_code = upstream.status_code
+
             await upstream.aclose()
             await client.aclose()
 
             return Response(
-                status_code=upstream.status_code,
+                status_code=status_code,
                 headers=response_headers
             )
 
+        # ------------------------------------------
+        # VIDEO SEGMENTS / KEYS / OTHER RESOURCES
+        # ------------------------------------------
+
         async def stream_response():
+
             try:
+
                 async for chunk in upstream.aiter_bytes():
                     yield chunk
+
             finally:
+
                 await upstream.aclose()
                 await client.aclose()
 
@@ -370,20 +419,33 @@ async def proxy(request: Request):
         )
 
     except HTTPException:
+
         await client.aclose()
         raise
 
     except httpx.TimeoutException:
+
         await client.aclose()
-        raise HTTPException(504, "Upstream timed out")
+
+        raise HTTPException(
+            504,
+            "Upstream request timed out"
+        )
 
     except httpx.RequestError as e:
+
         await client.aclose()
+
         raise HTTPException(
             502,
             f"Upstream connection failed: {str(e)}"
         )
 
     except Exception:
+
         await client.aclose()
-        raise HTTPException(500, "Proxy internal error")
+
+        raise HTTPException(
+            500,
+            "Proxy internal error"
+        )
